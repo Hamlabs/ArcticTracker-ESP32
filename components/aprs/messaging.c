@@ -30,6 +30,9 @@
 #include "dupcheck.h"
 #include "esp_rom_md5.h"
 #include "mbedtls/base64.h"
+#include "encryption.h"
+#include "msgmap.h"
+
 
 
    
@@ -39,6 +42,11 @@
 
 #define STACK_MSG 4200
 #define TAG "messaging"
+   
+#define NO_ACK 0
+#define REJ    -1
+#define ACK    1
+   
    
 static FBQ msg;
 static bool msg_on = false;
@@ -114,6 +122,7 @@ void msg_sendack(char* to, char* msgid, bool accept) {
     fbuf_putstr(&packet, buf );                            
     fbq_put(outframes, packet); 
     sleepMs(10);
+    dupcheck_add( (accept==ACK? msgids_acked : msgids_rejected), msgid);
 }
 
 
@@ -147,6 +156,51 @@ static bool md5_checkmac(const char* mac, const char* sender, const char* recipi
         return (strncmp(mac, b64dig, 8) == 0);
     else 
         return false;
+}
+
+
+
+
+/**
+ * Increments or decrements a non-negative integer string in place.
+ * Returns true on success, or false if trying to decrement "0".
+ */
+
+static bool step_num_str(char* buf, char *num_str, bool increment) {
+    if (!num_str || num_str[0] == '\0') return false;
+    strcpy(buf, num_str);
+    int len = strlen(buf);
+    int i = len - 1;
+
+    if (increment) {
+        // Propagate carry from right to left
+        while (i >= 0 && buf[i] == '9') {
+            buf[i] = '0';
+            i--;
+        }
+
+        if (i >= 0) 
+            buf[i]++;
+        else {
+            // All digits were '9' (e.g., "99" -> "100")
+            memmove(buf + 1, buf, len + 1);
+            buf[0] = '1';
+        }
+    } else {
+        if (strcmp(buf, "0") == 0) return false;
+
+        // Propagate borrow from right to left
+        while (i >= 0 && buf[i] == '0') {
+            buf[i] = '9';
+            i--;
+        }
+        buf[i]--;
+
+        // Strip leading zero if length shrank (e.g., "100" -> "099" -> "99")
+        if (buf[0] == '0' && len > 1) 
+            memmove(buf, buf + 1, len);
+    }
+    return true;
 }
 
 
@@ -186,35 +240,131 @@ static void get_recipient(char* msgto, FBUF* frame) {
 
 
 
+
+/*************************************************************************************
+ * Handle the content of message. This can be a command, e.g. "MSG"
+ *************************************************************************************/
+     
+static int8_t handle_content(char* from, char* content) {
+    if (strncmp(content, "MSG", 3) == 0) {
+        int ulen = strcspn(content, "@");
+        char* uid = content+4;
+        char* msg = strchr(content+4, (int) ' ');
+        char buf[256];
+        content[ulen]= '\0';
+        sprintf(buf, "%s: %s", uid, msg); 
+        msg_show(from, buf);
+        return ACK;
+    }
+    else
+        return REJ;
+}
+
+
+/***********************************************************************************
+ * Handle encrypted message
+ ***********************************************************************************/
+
+static int8_t handle_encrypted(char* from, char* to, char* msgid, char* input) {
+    /* Content is base64 encoded ciphertext */
+    ESP_LOGI(TAG, "Encrypted msg: '%s': '%s'", msgid, input);
+    char* content = input;
+    char* tmp = NULL;
+    size_t csize = strlen(content);
+    char x_msgid[8];
+    bool ack_x_msgid = false;
+    
+    if (content[0] == ';') {
+        /* Last part of a splitted message: */
+        /* Has a first part arrived? */
+        ESP_LOGI(TAG, "Split message. Last part: '%s'", msgid);
+        step_num_str(x_msgid, msgid, false);
+        msg_rec_t *prev = msgmap_get(x_msgid); 
+        if (prev != NULL) {
+            /* 
+             * if first part has arrived, reconstruct and continue with decryption 
+             * using the first msgid 
+             */
+            msgid = x_msgid;
+            csize = csize + strlen(prev->content) - 2;
+            char *tmp = malloc(csize+1);
+            strcpy(tmp, prev->content);
+            tmp[strlen(tmp)-1] = '\0';
+            strcat(tmp, content+1);
+            content = tmp;
+            ack_x_msgid = true;
+            msgmap_remove(x_msgid);
+        }
+        else {
+            /* Save it and ack it */
+            msgmap_put(msgid, content);
+            return ACK;
+        }
+    }
+    else if (content[csize-1] == ';') {
+        /* First part of a splitted message: */
+        /* Has the last part arrived? */
+        ESP_LOGI(TAG, "Split message. First part: '%s'", msgid);
+        step_num_str(x_msgid, msgid, true);
+        msg_rec_t *next = msgmap_get(x_msgid); 
+        if (next != NULL) {
+             /* 
+              * If the last part has arrived already, reconstruct and 
+              * continue with decryption 
+              */
+            csize = csize + strlen(next->content) - 2;
+            char *tmp = malloc(csize+1);
+            strcpy(tmp, content);
+            tmp[strlen(tmp)-1] = '\0';
+            strcat(tmp, next->content+1);
+            content = tmp;
+            msgmap_remove(x_msgid);
+        }
+        else {
+            /* Save it and don't ack it */
+            msgmap_put(msgid, content);
+            return NO_ACK;
+        }
+    }
+        
+    /* Do the decryption and handling of content */
+    char *res = malloc(csize);
+    bool ret = false; 
+    char retval = sec_decryptB64(res, content, csize, msgid, true);
+    if (retval == 0) 
+        ret = handle_content(from, res);
+    else
+        ESP_LOGI(TAG, "Decryption error: %d", retval);
+        
+    free(res);
+    if (tmp != NULL)
+        free(tmp);
+    if (ack_x_msgid) {
+        msg_sendack(from, x_msgid, ret);
+        return ACK;
+    }
+    return ret;
+}
+
+
+
+
 /***********************************************************************************
  * Handle authenticated message
  ***********************************************************************************/
 
-static bool handle_authenticated(char* from, char* to, char* msgid, char* mac, char* content) {
+static int8_t handle_authenticated(char* from, char* to, char* msgid, char* mac, char* content) {
     /*
      * Generate a MD5 checksum and compare with the mac given
-     * Handle the content of message. This can be a command, e.g. "MSG"
      */
-    char buf[MAX_MSG_LEN];
     ESP_LOGI(TAG, "Authenticated msg: %s: %s mac=%s", from, msgid, mac);
     if (md5_checkmac(mac, from, to, content, msgid)) {
         ESP_LOGI(TAG, "Msg authentication sucess: %s", msgid);
-        if (strncmp(content, "MSG", 3) == 0) {
-            int ulen = strcspn(content, "@");
-            char* uid = content+4;
-            char* msg = strchr(content+4, (int) ' ');
-            content[ulen]= '\0';
-            sprintf(buf, "%s: %s", uid, msg); 
-                
-            msg_show(from, buf);
-            return true;
-        }
-        else
-            return false;
+        return handle_content(from, content);
     }
     else {
         ESP_LOGI(TAG, "Msg authentication failed: %s", msgid);
-        return false;
+        return REJ;
     }
 }
 
@@ -224,7 +374,7 @@ static bool handle_authenticated(char* from, char* to, char* msgid, char* mac, c
  *  Handle acked incoming message
  ******************************************************************************/
 
-static void handle_acked(FBUF* frame, char* from, char* to, char* msgid, char* content) {
+static void handle_acked(FBUF* frame, char* from, char* dest, char* msgto, char* msgid, char* content) {
     /* Use 2 dupcheckers. One for acked and one for rejected messages */
     if (dupcheck_exists(msgids_acked, msgid)) {
         msg_sendack(from, msgid, true);
@@ -234,20 +384,23 @@ static void handle_acked(FBUF* frame, char* from, char* to, char* msgid, char* c
         msg_sendack(from, msgid, false);
         return;
     }
+    ESP_LOGI(TAG, "Handle acked: %s", msgid);
     
     int len = strlen(content);
-    bool accept = true;
+    int8_t accept = REJ;
     
-    if (content[len-9] == '#') {
+    if (strncmp(dest, "APPSE1", 6) == 0)
+        accept = handle_encrypted(from, msgto, msgid, content);
+    else if (content[len-9] == '#') {
         /* MD5 MAC authentication */
         char* mac = content + len - 8;
         content[len-9] = '\0';
-        handle_authenticated(from, to, msgid, mac, content);
+        accept = handle_authenticated(from, msgto, msgid, mac, content);
     }
-    /* Send and register the ack/rej response */
-    msg_sendack(from, msgid, accept);
-    dupcheck_add( (accept? msgids_acked : msgids_rejected), msgid);
     
+    /* Send and register the ack/rej response */
+    if (accept != NO_ACK)
+        msg_sendack(from, msgid, accept==ACK);
 }
 
 
@@ -256,7 +409,7 @@ static void handle_acked(FBUF* frame, char* from, char* to, char* msgid, char* c
  *  Handle incoming message
  ******************************************************************************/
 
-static void handle_messsage(FBUF* frame, char* from) {
+static void handle_messsage(FBUF* frame, char* from, char* dest) {
     char msgto[10];
     char content[MAX_MSG_LEN+1]; 
     char seqno[6];
@@ -270,9 +423,9 @@ static void handle_messsage(FBUF* frame, char* from) {
     
     fbuf_getChar(frame); 
     readText(frame, '{', 0, MAX_MSG_LEN, content);
-    readText(frame, 0, 0, 6, seqno);
+    readText(frame, ' ', '\n', 4, seqno);
     if (strlen(seqno) > 0) 
-        handle_acked(frame, from, msgto, seqno, content);
+        handle_acked(frame, from, dest, msgto, seqno, content);
     else {
         ESP_LOGI(TAG, "Message received from: %s: %s", from, content);
         msg_show(from, content);
@@ -287,21 +440,21 @@ static void handle_messsage(FBUF* frame, char* from) {
 
 static void handle_3drparty(FBUF* frame) {
     char from[16]; 
-    char to[16];
+    char dest[16];
     char digis[100];
-    to[0] = 0;
+    dest[0] = 0;
     digis[0] = 0;
     
     if (readText(frame, '>', ':', 16, from) == '>')
-        if (readText(frame, ',', ':', 16, to) == ',')
+        if (readText(frame, ',', ':', 16, dest) == ',')
             if (readText(frame, ':', 0, 100, digis) == ':')
-    if (to[0] == 0)
+    if (dest[0] == 0)
         return;
     
     /* Is content of packet a message? */
     char c = fbuf_getChar(frame);
     if (c == TYPE_MSG) 
-        handle_messsage(frame, from);
+        handle_messsage(frame, from, dest);
 }
 
 
@@ -330,10 +483,13 @@ static void msg_receive (void *arg)
 
             if (ctrl==FTYPE_UI) {
                 char fromstr[16];
+                char dest[16];
                 char c = fbuf_getChar(&frame);
                 addr2str(fromstr, &from);
+                addr2str(dest, &to);
+                
                 if (c == TYPE_MSG) 
-                    handle_messsage(&frame, fromstr);
+                    handle_messsage(&frame, fromstr, dest);
                 else if (c == TYPE_3RDPARTY)
                     handle_3drparty(&frame);
             }

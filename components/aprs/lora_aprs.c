@@ -203,7 +203,7 @@ static void rxdecoder (void* arg) {
             continue;
         }
         
-        len = lora_ReceivePacket(buf, 200);
+        len = lora_ReceivePacket(buf, 255);
         buf[len] = '\0';
         lora_GetPacketStatus(&rssi, &sigrssi, &snr);
         long ferror = lora_GetFreqError(125);

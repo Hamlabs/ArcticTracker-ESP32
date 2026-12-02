@@ -40,6 +40,7 @@
 #define DERIVED_KEY_LENGTH 32
 #define PBKDF2_ITERATIONS 16384
 #define SALT_APRSPOS "(9L73)_GHS^:(he#Ob6~C$eQ,yDdxZXx"
+#define SALT_APRSMSG "#=^ouise@!_rQp,UL^{pUL.~!v[nnHSf"
 #define SALT_SAPIKEY "*E^o2Zse@!_rQp:kL%{4qL.~!v[n&HS)"
 #define SALT_APIKEY  "Qcb_N56Z9e@A1.8),&#++ekwR]?xc<y_"
 
@@ -49,12 +50,45 @@
  */
 
 static uint8_t _cryptkey[DERIVED_KEY_LENGTH]; 
+static uint8_t _mcryptkey[DERIVED_KEY_LENGTH]; 
 static uint8_t _apikey[DERIVED_KEY_LENGTH]; 
 static uint8_t _sapikey[DERIVED_KEY_LENGTH]; 
 
 #define TAG "secutils"
 
 
+
+static char* restore_base64_padding(const char* input) {
+    if (input == NULL) 
+        return NULL;
+
+    size_t len = strlen(input);
+    if (input[len-1] == '=')
+        return strdup(input);
+    
+    size_t remainder = len % 4;
+
+    /* A valid unpadded Base64 string cannot have a remainder of 1.
+     * (1 byte = 2 chars, 2 bytes = 3 chars, 3 bytes = 4 chars) 
+     */
+    if (remainder == 1) 
+        return NULL; 
+    
+    /* Calculate how many '=' characters are needed (0, 1, or 2) */
+    size_t padding = (remainder == 0) ? 0 : (4 - remainder);
+    size_t total_len = len + padding;
+
+    char* padded = (char*)malloc(total_len + 1);
+    if (padded == NULL) 
+        return NULL; 
+    
+    memcpy(padded, input, len);
+    for (size_t i = 0; i < padding; i++) 
+        padded[len + i] = '=';
+    
+    padded[total_len] = '\0';
+    return padded;
+}
 
 
 /**
@@ -95,8 +129,10 @@ static uint8_t * gcm_siv_encrypt(uint8_t *buf, uint8_t* key, char* cleartext, si
 {
     uint8_t ivect[12], aad[1]; 
     memset(ivect, 0, 12);
-    strncpy((char*) ivect, nonce, strlen(nonce));
-    
+    size_t nlen = strlen(nonce);
+    if (nlen > 12)
+        nlen = 12;
+    strncpy((char*) ivect, nonce, nlen);
     GCM_SIV_encrypt ( 
             key, ivect,
             (void*) aad, 0,                 
@@ -106,12 +142,38 @@ static uint8_t * gcm_siv_encrypt(uint8_t *buf, uint8_t* key, char* cleartext, si
 }
 
 
+
 /**
- * Set a key to be used for encryption. 
- * The key is derived from a passphrase using PBKDF2. 
+ * Decrypt a text using a key, and a nonce. 
+ */
+static bool gcm_siv_decrypt(uint8_t *buf, uint8_t* key, char* ciphertext, size_t size, char* nonce) 
+{
+    uint8_t ivect[12], aad[1]; 
+    memset(ivect, 0, 12);
+    size_t nlen = strlen(nonce);
+    if (nlen > 12)
+        nlen = 12;
+    strncpy((char*) ivect, nonce, nlen);
+    char res = GCM_SIV_decrypt ( 
+            key, ivect,
+            (void*) aad, 0,                 
+            (void*) ciphertext, size,  
+            (void*) buf );    
+    return res;
+}
+
+
+
+
+
+
+/**
+ * Set keys to be used for encryption. 
+ * The keys are derived from a passphrase using PBKDF2. 
  */ 
 void sec_set_cryptkey(char* keyphrase) {
     sec_derive_key(_cryptkey, keyphrase, SALT_APRSPOS);
+    sec_derive_key(_mcryptkey, keyphrase, SALT_APRSMSG);
 }
 
 
@@ -142,14 +204,29 @@ uint8_t * sec_encrypt(uint8_t *buf, char* cleartext, size_t size, char* nonce) {
 }
 
 
+
+/**
+ *  Encrypt a string using AES-GCM-SIV. Encode with Base91
+ */
+size_t sec_encryptB91(char *res, size_t dsize, char* cleartext, size_t size, char* nonce) {
+    size_t csize = size + 16;
+    uint8_t *buf = (uint8_t*) malloc(csize);
+    gcm_siv_encrypt(buf, _cryptkey, cleartext, size, nonce);
+    size_t len = encodeBase91(buf, res, csize);
+    free(buf);
+    return len;
+}
+
+
+
 /**
  *  Encrypt a string using AES-GCM-SIV. Encode with Base64.
  */
-size_t sec_encryptB64(char *res, size_t dsize, char* cleartext, size_t size, char* nonce) {
+size_t sec_encryptB64(char *res, size_t dsize, char* cleartext, size_t size, char* nonce, bool msg) {
     size_t csize = size + 16;
     size_t olen;
     uint8_t *buf = (uint8_t*) malloc(csize);
-    gcm_siv_encrypt(buf, _cryptkey, cleartext, size, nonce);
+    gcm_siv_encrypt(buf, (msg ? _mcryptkey : _cryptkey), cleartext, size, nonce);
     
     mbedtls_base64_encode((unsigned char*) res, dsize, &olen, buf, csize);
     free(buf);
@@ -159,16 +236,18 @@ size_t sec_encryptB64(char *res, size_t dsize, char* cleartext, size_t size, cha
 
 
 /**
- *  Encrypt a string using AES-GCM-SIV. Encode with Base91
+ *  Decrypt a string using AES-GCM-SIV. The ciphertext is encoded with Base64.
  */
-size_t sec_encryptB91(char *res, size_t dsize, char* cleartext, size_t size, char* nonce) {
-    size_t csize = size + 16;
-    uint8_t *buf = (uint8_t*) malloc(csize);
-    gcm_siv_encrypt(buf, _cryptkey, cleartext, size, nonce);
-    
-    size_t len = encodeBase91(buf, res, csize);
-    free(buf);
-    return len;
+char sec_decryptB64(char *res, char* ciphertext, size_t size, char* nonce, bool msg) {
+    uint8_t *cbuf = (uint8_t*) malloc(size+3);
+    size_t olen;
+    char* padded = restore_base64_padding(ciphertext);
+    mbedtls_base64_decode((unsigned char*) cbuf, size+2, &olen, (unsigned char*) padded, strlen(padded));
+    char retv = gcm_siv_decrypt((unsigned char*) res, (msg ? _mcryptkey :_cryptkey), (char*) cbuf, olen-16, nonce);
+    free(padded);
+    free(cbuf);
+    res[olen-16] = '\0';
+    return retv;
 }
 
 
