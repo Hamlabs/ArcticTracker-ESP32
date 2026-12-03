@@ -205,7 +205,8 @@ static void gui_thread (void* arg)
             if (!batt_charge() && charging && batt_percent() < 90)
                 { beeps(" -.-.  "); blipDown(); }
             charging = batt_charge();
-            mcount++;
+            if (msg_is_active())
+                mcount++;
         }
     
         if (!menu_is_active() && !msg_is_active() && !disp_popupActive())

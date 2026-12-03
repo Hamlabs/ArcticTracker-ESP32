@@ -39,6 +39,7 @@
 #define TYPE_MSG ':'
 #define TYPE_3RDPARTY '}'
 #define MAX_MSG_LEN 239
+#define MAX_CONTENT_LEN 104
 
 #define STACK_MSG 4200
 #define TAG "messaging"
@@ -250,9 +251,9 @@ static int8_t handle_content(char* from, char* content) {
         int ulen = strcspn(content, "@");
         char* uid = content+4;
         char* msg = strchr(content+4, (int) ' ');
-        char buf[256];
+        char buf[128];
         content[ulen]= '\0';
-        sprintf(buf, "%s: %s", uid, msg); 
+        snprintf(buf, MAX_CONTENT_LEN, "%s: %s", uid, msg); 
         msg_show(from, buf);
         return ACK;
     }
